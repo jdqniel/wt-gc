@@ -3,27 +3,15 @@
 [![CI](https://github.com/jdqniel/wt-gc/actions/workflows/ci.yml/badge.svg)](https://github.com/jdqniel/wt-gc/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A garbage collector for the git worktrees that AI coding agents leave behind.
-
-Claude Code, Codex, Cursor and similar tools give each task its own
-`git worktree`. Each one then builds its own `target/`, `node_modules/` or
-`.venv/`. The branch gets merged, the worktree stays, and a few weeks later
-dozens of them hold gigabytes of duplicated build output.
-
-`wt-gc` finds them, tells you which ones are finished, and removes those
-without touching work you have not saved.
-
-## Install
+Garbage collector for `git worktree` checkouts left behind by coding agents. Finds merged, gone, and stale worktrees—plus gigabytes of duplicated `target/`, `node_modules/`, and `.venv/` caches—and cleans them safely.
 
 ```sh
 cargo install --git https://github.com/jdqniel/wt-gc
 ```
 
-Needs Rust 1.85+ and git 2.36+. Tested on Linux and macOS.
+Requires Rust 1.85+ and git 2.36+ (Linux & macOS).
 
-## Use
-
-See what is there:
+## Usage
 
 ```console
 $ wt-gc
@@ -39,7 +27,7 @@ Reclaimable: 385.0 MiB in 3 worktrees (wt-gc prune)
        plus: 128.0 MiB of build caches in worktrees that stay (wt-gc clean-caches)
 ```
 
-Preview the removal, then do it:
+Dry-run first, then apply:
 
 ```console
 $ wt-gc prune
@@ -53,88 +41,42 @@ Dry run: 3 worktrees, 385.0 MiB. Repeat with --apply to delete.
 $ wt-gc prune --apply
 ```
 
-More:
-
 ```sh
-wt-gc clean-caches --apply       # delete build caches in stale worktrees, keep the worktrees
-wt-gc --root ~/code              # every repository under a directory
-wt-gc --days 30                  # stale after 30 days instead of 14
-wt-gc --base develop             # measure "merged" against another branch
-wt-gc --cache-dir build          # treat build/ as a cache too
+wt-gc clean-caches --apply       # purge ignored build caches in stale worktrees, keep worktrees
+wt-gc --root ~/code              # scan every repo under a directory
+wt-gc --days 30 --base develop   # customize staleness threshold and base branch
+wt-gc --cache-dir build          # add custom cache directory name
 wt-gc --json | jq '.worktrees[] | select(.prunable) | .path'
 ```
-
-The exit code is 0 on success, 1 if anything failed and 2 for invalid arguments.
 
 ## Statuses
 
 | Status | Meaning | `prune --apply` |
 | --- | --- | --- |
-| `merged` | The branch's work is in the default branch, by merge, rebase or squash | removes |
-| `gone` | The upstream branch was deleted | removes |
-| `stale` | No commits or file changes for `--days` days | removes |
-| `missing` | The directory is already gone | clears git's metadata |
-| `dirty` | Holds work that could be lost: uncommitted changes, a half-done rebase or merge, detached commits on no branch, or another repository inside | keeps |
+| `merged` | Branch is in default branch (merge, rebase, or squash via patch-id) | removes |
+| `gone` | Upstream branch was deleted | removes |
+| `stale` | No commits or file changes for `--days` (default 14) | removes |
+| `missing` | Directory already gone | clears git metadata |
+| `dirty` | Uncommitted changes, in-progress merge/rebase, detached commits, or nested repo | keeps |
 | `locked` | Locked with `git worktree lock` | keeps |
-| `active` | None of the above | keeps |
-
-`wt-gc` never fetches. Run `git fetch --prune` first so that `merged` and
-`gone` reflect the remote.
-
-A new branch with no commits of its own counts as `active`, not `merged`: an
-agent may be about to start working there.
+| `active` | Active or brand-new branch with no commits yet | keeps |
 
 ## Safety
 
-- **Dry run by default.** Only `--apply` deletes.
-- **Branches are never deleted.** To get a removed worktree back, run
-  `git worktree add <path> <branch>`.
-- **`--force` is limited.** It includes `dirty` and `locked` worktrees only if
-  they are also merged, gone or stale, and it does lose their uncommitted work.
-  `active` worktrees are never removed.
-- **Some worktrees are always kept:** the main one, the one you are in, any that
-  contains another worktree, and any that git cannot read.
-- **State is checked twice.** Each worktree is inspected again right before it is
-  removed, and git's own check for uncommitted changes stays on.
-- **A cache must be ignored by git.** A `dist/` with tracked or untracked files
-  in it is left alone, whatever its name.
+- **Dry-run by default.** Only `--apply` deletes; branches are never deleted (`git worktree add <path> <branch>` restores).
+- **Scoped `--force`:** only overrides `dirty`/`locked` when the worktree is also `merged`, `gone`, or `stale`. Never touches `active`, main, current, or parent worktrees.
+- **TOCTOU check:** re-verifies git state immediately before each removal.
+- **Strict caches:** `clean-caches` only deletes directories fully ignored by git.
+- **Caveats:** never runs `git fetch` (run `git fetch --prune` first); removing a worktree deletes ignored files like `.env` (listed in dry-run); cannot detect live processes inside a worktree.
 
-Know before you run it:
-
-- Removing a worktree also deletes its ignored files, such as `.env`. The dry
-  run names the ones that are not build caches.
-- `wt-gc` cannot tell whether a process is running in a worktree. Check the
-  dry run if agents are working at the same time.
-- Sizes count hard links once per worktree. With package managers that link or
-  clone files from a shared store, the space actually freed can be smaller.
-
-## How it works
+## Architecture
 
 ```text
-discover ──▶ scan ──▶ classify ──▶ gc ──▶ report
- repos      facts     decision    delete   table / JSON
+discover ──▶ scan (rayon) ──▶ classify (pure) ──▶ gc ──▶ report (table / JSON)
 ```
-
-- `discover` reads `git worktree list --porcelain` and sets the main worktree apart.
-- `scan` inspects worktrees and walks their files in parallel with
-  [rayon](https://github.com/rayon-rs/rayon).
-- `classify` is a pure function from facts to a decision.
-- `gc` is the only module that deletes anything.
-
-Squash merges are detected by comparing patch ids: the whole branch is written
-as one unreferenced commit and looked up with `git cherry`. `git gc` cleans up
-that object later.
-
-## Development
 
 ```sh
-make check   # format, clippy, tests
+make check   # fmt, clippy, unit + real-repo integration tests
 ```
 
-The integration tests build real repositories and worktrees in temporary
-directories. [AGENTS.md](AGENTS.md) has the architecture and the safety rules
-for contributors, human or not.
-
-## License
-
-[MIT](LICENSE)
+Invariants: [AGENTS.md](AGENTS.md). License: [MIT](LICENSE).
