@@ -1,5 +1,7 @@
 # wt-gc
 
+> **Archived. No longer maintained: the parts I use now live in my own private tooling.**
+
 [![CI](https://github.com/jdqniel/wt-gc/actions/workflows/ci.yml/badge.svg)](https://github.com/jdqniel/wt-gc/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
